@@ -1,0 +1,33 @@
+services:
+  http-sql-server:
+    build:
+      context: .
+      args:
+        PYTHON_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"
+    container_name: docker-http-sql-server
+    restart: unless-stopped
+    ports:
+      - "${HOST_SQL_HTTP_PORT:-8787}:8787"
+      - "${HOST_SQL_MCP_PORT:-8788}:8788"
+    environment:
+      SQL_HTTP_HOST: "0.0.0.0"
+      SQL_HTTP_PORT: "8787"
+      SQL_MCP_ENABLE: "${SQL_MCP_ENABLE:-1}"
+      SQL_MCP_HOST: "0.0.0.0"
+      SQL_MCP_PORT: "8788"
+      SQL_MCP_PATH: "${SQL_MCP_PATH:-/mcp}"
+      SQL_RUNTIME_DB_JSON: "${SQL_RUNTIME_DB_JSON:-/app/config/db.json}"
+      SQL_DB_HOST: "${SQL_DB_HOST:-}"
+      SQL_DB_PORT: "${SQL_DB_PORT:-}"
+      SQL_DB_USER: "${SQL_DB_USER:-}"
+      SQL_DB_PASSWORD: "${SQL_DB_PASSWORD:-}"
+      SQL_DB_NAME: "${SQL_DB_NAME:-}"
+      SQL_DEFAULT_MAX_ROWS: "${SQL_DEFAULT_MAX_ROWS:-500}"
+      SQL_MAX_ROWS_LIMIT: "${SQL_MAX_ROWS_LIMIT:-500}"
+      SQL_POOL_MAX_CONN: "${SQL_POOL_MAX_CONN:-10}"
+      SQL_DB_CONNECT_TIMEOUT_SEC: "${SQL_DB_CONNECT_TIMEOUT_SEC:-10}"
+      SQL_STATEMENT_TIMEOUT_MS: "${SQL_STATEMENT_TIMEOUT_MS:-9000}"
+      SQL_IDLE_IN_TX_TIMEOUT_MS: "${SQL_IDLE_IN_TX_TIMEOUT_MS:-9000}"
+      SQL_API_TOKEN: "${SQL_API_TOKEN:-}"
+    volumes:
+      - /opt/docker-data/http-sql-server/config:/app/config:ro
