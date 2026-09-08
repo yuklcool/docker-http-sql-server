@@ -13,10 +13,12 @@ from typing import Any, Dict, Tuple
 
 try:
     from mcp.server import FastMCP
+    from mcp.server.fastmcp import Context
     from starlette.requests import Request
     from starlette.responses import JSONResponse, Response
 except Exception as exc:
     FastMCP = None
+    Context = Any
     Request = Any
     JSONResponse = None
     Response = Any
@@ -29,6 +31,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_JSON = SCRIPT_DIR / 'config' / 'db.json'
 QUERY_ENDPOINT = '/v1/query'
 HEALTH_ENDPOINT = '/health'
+ORGAN_IDS_SQL = '''
+SELECT DISTINCT bor.organ_id
+FROM usermanger.user_info ui
+JOIN sl.auth_user_extend aue
+    ON aue.user_id = ui.yhid
+JOIN sl.b_organ_organrole bor
+    ON bor.organrole_id = aue.organrole_id
+WHERE ui.dlzh = %s
+    AND bor.organ_id IS NOT NULL
+'''
 
 
 def get_int_env(name: str, default: int) -> int:
@@ -245,18 +257,27 @@ def execute_sql_once(
     max_rows: int = DEFAULT_MAX_ROWS,
     request_id: str = None,
     attempt: int = 1,
+    login_id: str = None,
 ) -> Dict[str, Any]:
     t0 = now_ms()
     conn = None
     discard_conn = False
+    login_id = (login_id or '').strip()
 
     try:
         connect_start = now_ms()
         conn = POOL.getconn()
         connect_end = now_ms()
-        conn.autocommit = True
+        conn.autocommit = not bool(login_id)
 
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if login_id:
+                cur.execute(ORGAN_IDS_SQL, (login_id,))
+                organ_ids = [str(row['organ_id']) for row in cur.fetchall()]
+                cur.execute(
+                    "SELECT set_config('app.organ_ids', %s::text[]::text, true)",
+                    (organ_ids,),
+                )
             execute_start = now_ms()
             cur.execute(sql)
             execute_end = now_ms()
@@ -313,6 +334,8 @@ def execute_sql_once(
                     },
                 }
 
+            if login_id:
+                conn.commit()
             serialize_start = now_ms()
             _ = json.dumps(payload, ensure_ascii=False, default=str)
             serialize_end = now_ms()
@@ -323,10 +346,20 @@ def execute_sql_once(
         discard_conn = getattr(conn, 'closed', 0) != 0
         raise
     finally:
+        if login_id and conn is not None and not discard_conn:
+            try:
+                # End a failed transaction before reusing the pooled connection.
+                conn.rollback()
+                conn.autocommit = True
+            except Exception:
+                discard_conn = True
         put_connection(conn, discard=discard_conn)
 
 
-def execute_sql(sql: str, max_rows: int = DEFAULT_MAX_ROWS, request_id: str = None) -> Dict[str, Any]:
+def execute_sql(
+    sql: str, max_rows: int = DEFAULT_MAX_ROWS, request_id: str = None,
+    *, login_id: str = None,
+) -> Dict[str, Any]:
     if not sql or not sql.strip():
         return {'ok': False, 'error': 'Empty SQL'}
     if max_rows <= 0:
@@ -341,7 +374,10 @@ def execute_sql(sql: str, max_rows: int = DEFAULT_MAX_ROWS, request_id: str = No
     for attempt in (1, 2):
         attempts = attempt
         try:
-            return execute_sql_once(sql=sql, max_rows=max_rows, request_id=request_id, attempt=attempt)
+            return execute_sql_once(
+                sql=sql, max_rows=max_rows, request_id=request_id, attempt=attempt,
+                login_id=login_id,
+            )
         except PoolError as exc:
             return build_error_payload(
                 exc,
@@ -500,7 +536,8 @@ class SqlHttpHandler(BaseHTTPRequestHandler):
             if request_id is not None:
                 request_id = str(request_id)
 
-            resp = execute_sql(sql=sql, max_rows=max_rows, request_id=request_id)
+            login_id = self.headers.get('X-Login-Id', '').strip() or None
+            resp = execute_sql(sql=sql, max_rows=max_rows, request_id=request_id, login_id=login_id)
             self.send_json(resp, response_status(resp))
         except ValueError as exc:
             self.send_json(build_bad_request_payload(str(exc)), HTTPStatus.BAD_REQUEST)
@@ -546,8 +583,12 @@ def build_mcp_server(host: str, port: int, path: str):
         return enrich_mcp_payload(payload, tool_name='sql_service_health')
 
     @mcp_server.tool(description='Execute a read-only SQL query. Only SELECT and WITH queries are allowed.')
-    def sql_query_readonly(sql: str, max_rows: int = DEFAULT_MAX_ROWS, request_id: str = None) -> Dict[str, Any]:
-        payload = execute_sql(sql=sql, max_rows=max_rows, request_id=request_id)
+    def sql_query_readonly(
+        sql: str, max_rows: int = DEFAULT_MAX_ROWS, request_id: str = None, ctx: Context = None,
+    ) -> Dict[str, Any]:
+        request = ctx.request_context.request if ctx is not None else None
+        login_id = (request.headers.get('X-Login-Id', '').strip() or None) if request is not None else None
+        payload = execute_sql(sql=sql, max_rows=max_rows, request_id=request_id, login_id=login_id)
         return enrich_mcp_payload(payload, tool_name='sql_query_readonly')
 
     @mcp_server.custom_route('/health', methods=['GET'])
