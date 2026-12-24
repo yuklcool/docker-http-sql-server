@@ -61,6 +61,21 @@ def get_bool_env(name: str, default: bool) -> bool:
     raise ValueError(f'Invalid boolean env {name}: {raw}')
 
 
+def get_organ_ids_env() -> list[str]:
+    raw = os.environ.get('SQL_ORGAN_IDS', '').strip()
+    if not raw:
+        return []
+    try:
+        organ_ids = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError('SQL_ORGAN_IDS must be a JSON array of non-empty strings') from exc
+    if not isinstance(organ_ids, list) or any(
+        not isinstance(organ_id, str) or not organ_id.strip() for organ_id in organ_ids
+    ):
+        raise ValueError('SQL_ORGAN_IDS must be a JSON array of non-empty strings')
+    return organ_ids
+
+
 def normalize_url_path(value: str, default: str) -> str:
     normalized = (value or '').strip() or default
     if not normalized.startswith('/'):
@@ -81,6 +96,7 @@ DB_CONNECT_TIMEOUT_SEC = get_int_env('SQL_DB_CONNECT_TIMEOUT_SEC', 10)
 STATEMENT_TIMEOUT_MS = get_int_env('SQL_STATEMENT_TIMEOUT_MS', 9000)
 IDLE_IN_TX_TIMEOUT_MS = get_int_env('SQL_IDLE_IN_TX_TIMEOUT_MS', 9000)
 POOL_MAX_CONN = get_int_env('SQL_POOL_MAX_CONN', 10)
+FALLBACK_ORGAN_IDS = get_organ_ids_env()
 API_TOKEN = os.environ.get('SQL_API_TOKEN', '').strip()
 
 ENV_DB_KEYS = {
@@ -110,6 +126,7 @@ RETRYABLE_CONNECTION_ERROR_MARKERS = (
 try:
     import psycopg2
     import psycopg2.extras
+    import psycopg2.sql
     from psycopg2.pool import PoolError, ThreadedConnectionPool
 except Exception as exc:
     print(json.dumps({'ok': False, 'error': f'psycopg2 import failed: {exc}'}, ensure_ascii=False))
@@ -226,6 +243,17 @@ def put_connection(conn, discard: bool = False) -> None:
             conn.close()
 
 
+def reset_connection_context(conn) -> None:
+    # Roll back first: failed or unfinished transactions cannot run cleanup SQL.
+    conn.rollback()
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        # NONE restores session_user rather than a possibly configured role default.
+        cur.execute('SET ROLE NONE')
+        # Explicitly clear even a session-level value committed by a previous query.
+        cur.execute("SELECT set_config('app.organ_ids', '', false)")
+
+
 def build_error_payload(
     error: Exception,
     *,
@@ -263,17 +291,35 @@ def execute_sql_once(
     conn = None
     discard_conn = False
     login_id = (login_id or '').strip()
+    use_transaction = bool(login_id or FALLBACK_ORGAN_IDS)
 
     try:
         connect_start = now_ms()
         conn = POOL.getconn()
+        try:
+            reset_connection_context(conn)
+        except Exception:
+            discard_conn = True
+            raise
         connect_end = now_ms()
-        conn.autocommit = not bool(login_id)
+        conn.autocommit = not use_transaction
 
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            organ_ids = FALLBACK_ORGAN_IDS
             if login_id:
                 cur.execute(ORGAN_IDS_SQL, (login_id,))
                 organ_ids = [str(row['organ_id']) for row in cur.fetchall()]
+                cur.execute(
+                    'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s) AS role_exists',
+                    (login_id,),
+                )
+                if cur.fetchone()['role_exists']:
+                    cur.execute(
+                        psycopg2.sql.SQL('SET LOCAL ROLE {}').format(
+                            psycopg2.sql.Identifier(login_id)
+                        )
+                    )
+            if use_transaction:
                 cur.execute(
                     "SELECT set_config('app.organ_ids', %s::text[]::text, true)",
                     (organ_ids,),
@@ -334,7 +380,7 @@ def execute_sql_once(
                     },
                 }
 
-            if login_id:
+            if use_transaction:
                 conn.commit()
             serialize_start = now_ms()
             _ = json.dumps(payload, ensure_ascii=False, default=str)
@@ -343,14 +389,12 @@ def execute_sql_once(
             payload['timing_ms']['total'] = serialize_end - t0
             return payload
     except Exception:
-        discard_conn = getattr(conn, 'closed', 0) != 0
+        discard_conn = discard_conn or getattr(conn, 'closed', 0) != 0
         raise
     finally:
-        if login_id and conn is not None and not discard_conn:
+        if conn is not None and not discard_conn:
             try:
-                # End a failed transaction before reusing the pooled connection.
-                conn.rollback()
-                conn.autocommit = True
+                reset_connection_context(conn)
             except Exception:
                 discard_conn = True
         put_connection(conn, discard=discard_conn)
